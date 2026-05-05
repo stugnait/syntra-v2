@@ -1,0 +1,93 @@
+{
+  "mapName": "de_ancient",
+  "type": "affine",
+  "points": [
+    {
+      "id": "point_1",
+      "round": 1,
+      "player": "Shpetkii",
+      "side": "t",
+      "game": [
+        -520.0,
+        -2224.0
+      ],
+      "canvas": [
+        475.648,
+        944.962
+      ]
+    },
+    {
+      "id": "point_2",
+      "round": 1,
+      "player": "Evybe",
+      "side": "ct",
+      "game": [
+        -192.0,
+        1696.0
+      ],
+      "canvas": [
+        591.255,
+        17.104
+      ]
+    },
+    {
+      "id": "point_3",
+      "round": 1,
+      "player": "Fafaroni",
+      "side": "t",
+      "game": [
+        -584.0,
+        -2288.0
+      ],
+      "canvas": [
+        452.831,
+        966.586
+      ]
+    }
+  ],
+  "transform": {
+    "a": 0.356885927,
+    "b": -0.000370302,
+    "c": 660.40513029,
+    "d": -0.110415367,
+    "e": -0.227459633,
+    "f": 381.675786192
+  },
+  "meta": {
+    "createdFromDemo": "1-3a0aeb7b-2eb3-4fa9-9929-0539c302c871-1-1.dem",
+    "hasMapImage": true,
+    "note": "Affine calibration from player control points",
+    "baseCalibration": {
+      "imageCrop": {
+        "x": 125,
+        "y": 75,
+        "w": 750,
+        "h": 864
+      },
+      "offset": {
+        "x": 15,
+        "y": -5
+      },
+      "zoom": 1.119
+    },
+    "normalizedCalibration": {
+      "imageCrop": {
+        "x": 125,
+        "y": 75,
+        "w": 750,
+        "h": 864
+      },
+      "offset": {
+        "x": 15,
+        "y": -5
+      },
+      "zoom": 1.119
+    },
+    "mapData": {
+      "pos_x": -2953,
+      "pos_y": 2164,
+      "scale": 5,
+      "source": "manual_fallback"
+    }
+  }
+}
