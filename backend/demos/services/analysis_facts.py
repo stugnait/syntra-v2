@@ -329,6 +329,22 @@ def _team_score(result: dict[str, Any], rosters: list[dict[str, Any]]) -> dict[s
     }
 
 
+def _match_status(score: dict[str, Any]) -> dict[str, Any]:
+    team_a = _i(score.get("team_a"))
+    team_b = _i(score.get("team_b"))
+    leader = "team_a" if team_a > team_b else "team_b" if team_b > team_a else ""
+    max_score = max(team_a, team_b)
+    min_score = min(team_a, team_b)
+    completed = max_score >= 13
+    return {
+        "completed": completed,
+        "isPartial": not completed,
+        "leader": leader,
+        "leaderScore": max_score,
+        "trailerScore": min_score,
+    }
+
+
 def _player_map(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
         _s(player.get("name")): player
@@ -416,6 +432,340 @@ def _zone_problems_for_team(result: dict[str, Any], team: dict[str, Any]) -> lis
         key=lambda row: (_i(row.get("deaths")), _f(row.get("seconds"))),
         reverse=True,
     )[:5]
+
+
+def _round_row_map(result: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {
+        _i(row.get("roundNum") or row.get("round") or row.get("round_number")): row
+        for row in (result.get("rounds") or [])
+        if _i(row.get("roundNum") or row.get("round") or row.get("round_number"))
+    }
+
+
+def _round_elapsed_seconds(result: dict[str, Any], round_num: int, tick: int) -> float:
+    round_row = _round_row_map(result).get(round_num) or {}
+    start_tick = _i(round_row.get("statsStart") or round_row.get("freezeEnd") or round_row.get("start"))
+    tickrate = max(1, _i(result.get("tickrate"), 64))
+    return max(0.0, (tick - start_tick) / tickrate)
+
+
+def _round_phase(result: dict[str, Any], round_num: int, tick: int) -> str:
+    seconds = _round_elapsed_seconds(result, round_num, tick)
+    if seconds < 20:
+        return "opening"
+    if seconds < 50:
+        return "mid"
+    return "late"
+
+
+def _team_side_breakdown(result: dict[str, Any], team: dict[str, Any]) -> dict[str, Any]:
+    sides = {"ct": {"rounds": 0}, "t": {"rounds": 0}}
+    player_map = _player_map(result)
+    players = [player_map.get(name, {"name": name}) for name in (team.get("players") or [])]
+
+    for player in players:
+        side_split = player.get("sideSplit") or {}
+        for side in ("ct", "t"):
+            row = side_split.get(side) or {}
+            sides[side]["rounds"] += _i(row.get("rounds"))
+            sides[side]["kills"] = sides[side].get("kills", 0) + _i(row.get("kills"))
+            sides[side]["deaths"] = sides[side].get("deaths", 0) + _i(row.get("deaths"))
+            sides[side]["assists"] = sides[side].get("assists", 0) + _i(row.get("assists"))
+            sides[side]["adrSum"] = sides[side].get("adrSum", 0.0) + _f(row.get("adr"))
+            sides[side]["impactSum"] = sides[side].get("impactSum", 0.0) + _f(row.get("impact"))
+            sides[side]["ratingSum"] = sides[side].get("ratingSum", 0.0) + _f(row.get("rating2"))
+            sides[side]["players"] = sides[side].get("players", 0) + (1 if row else 0)
+
+    for side in ("ct", "t"):
+        player_count = max(1, _i(sides[side].get("players"), 0))
+        kills = _i(sides[side].get("kills"))
+        deaths = _i(sides[side].get("deaths"))
+        sides[side] = {
+            "rounds": _i(sides[side].get("rounds")),
+            "kills": kills,
+            "deaths": deaths,
+            "assists": _i(sides[side].get("assists")),
+            "kd": round(kills / max(1, deaths), 2),
+            "adrAvg": round(_f(sides[side].get("adrSum")) / player_count, 1),
+            "impactAvg": round(_f(sides[side].get("impactSum")) / player_count, 2),
+            "ratingAvg": round(_f(sides[side].get("ratingSum")) / player_count, 2),
+        }
+
+    better_side = max(("ct", "t"), key=lambda side: (sides[side]["ratingAvg"], sides[side]["adrAvg"]))
+    worse_side = min(("ct", "t"), key=lambda side: (sides[side]["ratingAvg"], sides[side]["adrAvg"]))
+    return {
+        "ct": sides["ct"],
+        "t": sides["t"],
+        "betterSide": better_side,
+        "worseSide": worse_side,
+    }
+
+
+def _team_round_patterns(result: dict[str, Any], team_key: str, rosters: list[dict[str, Any]]) -> dict[str, Any]:
+    by_player = _team_by_player(rosters)
+    score = _team_score(result, rosters)
+    match_status = _match_status(score)
+    match_status = _match_status(score)
+    round_winners = {row["round"]: row for row in (score.get("roundWinners") or [])}
+    kills_by_round = defaultdict(list)
+
+    for kill in (result.get("events") or {}).get("kills") or []:
+        round_num = _round_num(kill)
+        if round_num:
+            kills_by_round[round_num].append(kill)
+
+    summary = {
+        "rounds": 0,
+        "openingAdvantageWon": 0,
+        "openingAdvantageLost": 0,
+        "openingDisadvantageWon": 0,
+        "openingDisadvantageLost": 0,
+        "multiKillLossRounds": 0,
+        "tradeFragRounds": 0,
+        "untradedDeathRounds": 0,
+        "closeLossRounds": [],
+    }
+
+    for round_num, kills in kills_by_round.items():
+        if not kills:
+            continue
+
+        summary["rounds"] += 1
+        winner_team = (round_winners.get(round_num) or {}).get("winnerTeam", "")
+        target_won = winner_team == team_key
+        kills_sorted = sorted(kills, key=_tick)
+        opening = kills_sorted[0]
+        opening_attacker_team = by_player.get(_attacker(opening), "")
+        opening_victim_team = by_player.get(_victim(opening), "")
+
+        team_kills = 0
+        team_deaths = 0
+        team_trade_kills = 0
+        team_untraded_deaths = 0
+
+        for kill in kills_sorted:
+            attacker_team = by_player.get(_attacker(kill), "")
+            victim_team = by_player.get(_victim(kill), "")
+            if attacker_team == team_key:
+                team_kills += 1
+            if victim_team == team_key:
+                team_deaths += 1
+            if attacker_team == team_key and _i(kill.get("isTrade")):
+                team_trade_kills += 1
+
+        if opening_attacker_team == team_key:
+            if target_won:
+                summary["openingAdvantageWon"] += 1
+            else:
+                summary["openingAdvantageLost"] += 1
+
+        if opening_victim_team == team_key:
+            if target_won:
+                summary["openingDisadvantageWon"] += 1
+            else:
+                summary["openingDisadvantageLost"] += 1
+
+        if team_kills >= 3 and not target_won:
+            summary["multiKillLossRounds"] += 1
+            summary["closeLossRounds"].append(
+                {
+                    "round": round_num,
+                    "teamKills": team_kills,
+                    "teamDeaths": team_deaths,
+                    "opening": {
+                        "attacker": _attacker(opening),
+                        "victim": _victim(opening),
+                    },
+                }
+            )
+
+        if team_trade_kills > 0:
+            summary["tradeFragRounds"] += 1
+
+        if team_deaths > team_trade_kills + 1:
+            summary["untradedDeathRounds"] += 1
+
+    opening_advantage_rounds = summary["openingAdvantageWon"] + summary["openingAdvantageLost"]
+    opening_disadvantage_rounds = summary["openingDisadvantageWon"] + summary["openingDisadvantageLost"]
+    summary["openingConversion"] = {
+        "withAdvantage": round(summary["openingAdvantageWon"] / max(1, opening_advantage_rounds) * 100, 1),
+        "afterOpeningDeath": round(summary["openingDisadvantageWon"] / max(1, opening_disadvantage_rounds) * 100, 1),
+    }
+    summary["closeLossRounds"] = summary["closeLossRounds"][:5]
+    return summary
+
+
+def _aggregate_team_zones(result: dict[str, Any], team: dict[str, Any]) -> dict[str, Any]:
+    players = set(team.get("players") or [])
+    zone_totals: dict[str, dict[str, Any]] = {}
+
+    for row in result.get("zoneLeaderboard") or []:
+        if row.get("player") not in players:
+            continue
+        zone_id = _s(row.get("zoneId"))
+        current = zone_totals.setdefault(
+            zone_id,
+            {
+                "zoneId": zone_id,
+                "zoneName": row.get("zoneName") or row.get("name") or zone_id,
+                "zoneColor": row.get("zoneColor"),
+                "seconds": 0.0,
+                "visits": 0,
+                "roundsVisited": 0,
+                "kills": 0,
+                "deaths": 0,
+                "players": set(),
+            },
+        )
+        current["seconds"] += _f(row.get("seconds"))
+        current["visits"] += _i(row.get("visits"))
+        current["roundsVisited"] += _i(row.get("roundsVisited"))
+        current["kills"] += _i(row.get("kills"))
+        current["deaths"] += _i(row.get("deaths"))
+        current["players"].add(row.get("player"))
+
+    zones = []
+    for row in zone_totals.values():
+        zones.append(
+            {
+                **row,
+                "players": sorted(str(player) for player in row["players"] if player),
+                "seconds": round(_f(row.get("seconds")), 2),
+                "kd": round(_i(row.get("kills")) / max(1, _i(row.get("deaths"))), 2),
+            }
+        )
+
+    zones.sort(key=lambda row: (_i(row.get("deaths")), _f(row.get("seconds"))), reverse=True)
+    strongest = sorted(zones, key=lambda row: (row["kd"], row["kills"], row["seconds"]), reverse=True)[:5]
+    return {
+        "hotZones": zones[:5],
+        "strongZones": strongest,
+        "timeLeaders": sorted(zones, key=lambda row: row["seconds"], reverse=True)[:5],
+    }
+
+
+def _team_utility_profile(result: dict[str, Any], team: dict[str, Any], rosters: list[dict[str, Any]]) -> dict[str, Any]:
+    players = set(team.get("players") or [])
+    by_player = _team_by_player(rosters)
+    rounds = _round_row_map(result)
+    kills = (result.get("events") or {}).get("kills") or []
+    damages = (result.get("events") or {}).get("damages") or []
+    blinds = (result.get("events") or {}).get("blinds") or []
+    score = _team_score(result, rosters)
+    round_winners = {row["round"]: row for row in (score.get("roundWinners") or [])}
+
+    event_map = {
+        "smoke": (result.get("events") or {}).get("smokes") or [],
+        "flash": (result.get("events") or {}).get("flashbangs") or [],
+        "he": (result.get("events") or {}).get("hegrenades") or [],
+        "molotov": (result.get("events") or {}).get("infernos") or [],
+    }
+
+    phase_stats: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+
+    for grenade_type, rows in event_map.items():
+        for row in rows:
+            thrower = _name(row, "user_name", "thrower_name", "player_name", "name", "attacker_name")
+            if thrower not in players:
+                continue
+
+            round_num = _round_num(row)
+            if not round_num:
+                continue
+
+            tick = _tick(row)
+            phase = _round_phase(result, round_num, tick)
+            bucket = phase_stats[phase].setdefault(
+                grenade_type,
+                {
+                    "type": grenade_type,
+                    "phase": phase,
+                    "throws": 0,
+                    "damage": 0,
+                    "killsAfterThrow": 0,
+                    "deathsAfterThrow": 0,
+                    "enemiesFlashed": 0,
+                    "flashDuration": 0.0,
+                    "roundsUsed": set(),
+                    "wonRounds": set(),
+                },
+            )
+
+            bucket["throws"] += 1
+            bucket["roundsUsed"].add(round_num)
+            target_won = (round_winners.get(round_num) or {}).get("winnerTeam", "") == team.get("key")
+            if target_won:
+                bucket["wonRounds"].add(round_num)
+
+            tickrate = max(1, _i(result.get("tickrate"), 64))
+            impact_window = tick + tickrate * (3 if grenade_type == "flash" else 8)
+
+            for damage in damages:
+                if _round_num(damage) != round_num or _name(damage, "attacker_name", "attacker", "attackerName", "player_name") != thrower:
+                    continue
+                damage_tick = _tick(damage)
+                if tick <= damage_tick <= impact_window:
+                    bucket["damage"] += _i(_get(damage, "dmg_health_real", "dmg_health", "health_damage", "damage", default=0))
+
+            for kill in kills:
+                kill_tick = _tick(kill)
+                if _round_num(kill) != round_num or not (tick <= kill_tick <= impact_window):
+                    continue
+                if _attacker(kill) == thrower:
+                    bucket["killsAfterThrow"] += 1
+                if _victim(kill) == thrower:
+                    bucket["deathsAfterThrow"] += 1
+
+            if grenade_type == "flash":
+                for blind in blinds:
+                    if _round_num(blind) != round_num:
+                        continue
+                    if _name(blind, "attacker_name", "attacker", "thrower_name", "player_name") != thrower:
+                        continue
+                    blind_tick = _tick(blind)
+                    if tick <= blind_tick <= impact_window:
+                        victim_name = _name(blind, "user_name", "victim_name", "victim", "player_name")
+                        if by_player.get(victim_name) != team.get("key"):
+                            bucket["enemiesFlashed"] += 1
+                            bucket["flashDuration"] += _f(_get(blind, "blind_duration", "flash_duration", "duration", default=0))
+
+    flat_rows = []
+    for phase, items in phase_stats.items():
+        for grenade_type, row in items.items():
+            rounds_used = sorted(_i(item) for item in row["roundsUsed"])
+            throws = max(1, row["throws"])
+            flat_rows.append(
+                {
+                    "type": grenade_type,
+                    "phase": phase,
+                    "throws": row["throws"],
+                    "roundsUsed": rounds_used,
+                    "roundsWon": sorted(_i(item) for item in row["wonRounds"]),
+                    "roundWinRate": round(len(row["wonRounds"]) / max(1, len(rounds_used)) * 100, 1),
+                    "damage": row["damage"],
+                    "damagePerThrow": round(row["damage"] / throws, 1),
+                    "killsAfterThrow": row["killsAfterThrow"],
+                    "deathsAfterThrow": row["deathsAfterThrow"],
+                    "enemiesFlashed": row["enemiesFlashed"],
+                    "flashDuration": round(row["flashDuration"], 2),
+                    "impactScore": round(
+                        row["damage"] * 0.08
+                        + row["killsAfterThrow"] * 3
+                        + row["enemiesFlashed"] * 0.75
+                        + len(row["wonRounds"]) * 1.5
+                        - row["deathsAfterThrow"] * 1.5,
+                        2,
+                    ),
+                }
+            )
+
+    flat_rows.sort(key=lambda row: (row["impactScore"], row["roundWinRate"], row["throws"]), reverse=True)
+    return {
+        "bySituation": flat_rows,
+        "bestSituations": flat_rows[:5],
+        "worstSituations": sorted(flat_rows, key=lambda row: (row["impactScore"], row["damagePerThrow"], -row["deathsAfterThrow"]))[:5],
+        "availablePhases": sorted(phase_stats.keys()),
+    }
 
 
 def _key_round_for_team(result: dict[str, Any], target_team_key: str, rosters: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -527,10 +877,15 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
     opponent_team = next((team for team in rosters if team.get("key") != target_team.get("key")), rosters[1] if len(rosters) > 1 else {})
 
     score = _team_score(result, rosters)
+    match_status = _match_status(score)
     target_stats = _team_stats(result, target_team)
     opponent_stats = _team_stats(result, opponent_team)
     key_round = _key_round_for_team(result, target_team["key"], rosters)
     worst_zones = _zone_problems_for_team(result, target_team)
+    side_breakdown = _team_side_breakdown(result, target_team)
+    round_patterns = _team_round_patterns(result, target_team["key"], rosters)
+    zone_control = _aggregate_team_zones(result, target_team)
+    utility_profile = _team_utility_profile(result, target_team, rosters)
 
     problems = []
 
@@ -549,6 +904,25 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
     if worst_zones:
         problems.append(f"найбільше проблем по смертях було в зоні {worst_zones[0].get('zoneName') or worst_zones[0].get('name')}")
 
+    if round_patterns["openingConversion"]["withAdvantage"] < 50 and (round_patterns["openingAdvantageWon"] + round_patterns["openingAdvantageLost"]) >= 3:
+        problems.append("opening advantages were converted poorly")
+
+    if round_patterns["openingConversion"]["afterOpeningDeath"] < 25 and (round_patterns["openingDisadvantageWon"] + round_patterns["openingDisadvantageLost"]) >= 3:
+        problems.append("team rarely recovered after losing the first duel")
+
+    if round_patterns["multiKillLossRounds"] >= 2:
+        problems.append("there were several high-frag rounds without round conversion")
+
+    if zone_control["hotZones"]:
+        hottest_zone = zone_control["hotZones"][0]
+        if _i(hottest_zone.get("deaths")) >= 3:
+            problems.append(f"map control broke down most often in {hottest_zone.get('zoneName')}")
+
+    worst_utility = utility_profile.get("worstSituations") or []
+    if worst_utility and worst_utility[0].get("throws"):
+        row = worst_utility[0]
+        problems.append(f"lowest-value utility was {row.get('type')} in {row.get('phase')} phase")
+
     positives = []
 
     if target_stats["openingKills"] > 0:
@@ -566,6 +940,17 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
     if target_stats["utilityDamage"] > 0:
         positives.append(f"utility damage: {target_stats['utilityDamage']}")
 
+    if round_patterns["openingConversion"]["withAdvantage"] >= 60 and (round_patterns["openingAdvantageWon"] + round_patterns["openingAdvantageLost"]) >= 3:
+        positives.append("opening advantages were converted well")
+
+    if zone_control["strongZones"]:
+        positives.append(f"best-controlled zone was {zone_control['strongZones'][0].get('zoneName')}")
+
+    best_utility = utility_profile.get("bestSituations") or []
+    if best_utility:
+        row = best_utility[0]
+        positives.append(f"best utility timing was {row.get('type')} in {row.get('phase')} phase")
+
     return {
         "type": "match",
         "mapName": result.get("mapName"),
@@ -577,11 +962,17 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
         "summary": {
             "mapName": result.get("mapName"),
             "score": score,
+            "matchStatus": match_status,
             "selectedTeam": target_team,
             "opponentTeam": opponent_team,
         },
+        "matchStatus": match_status,
         "targetTeamStats": target_stats,
         "opponentTeamStats": opponent_stats,
+        "sideBreakdown": side_breakdown,
+        "roundPatterns": round_patterns,
+        "zoneControl": zone_control,
+        "utilityProfile": utility_profile,
         "keyRound": key_round,
         "problems": problems,
         "positives": positives,

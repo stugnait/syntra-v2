@@ -60,6 +60,10 @@ def _short(value: Any, fallback: str = "—") -> str:
     return text if text else fallback
 
 
+def _friendly_ai_fallback_note() -> str:
+    return "AI-модель зараз недоступна, тому показаний локальний fact-based fallback."
+
+
 def _score_text(score: Any) -> str:
     if isinstance(score, dict):
         if score.get("text"):
@@ -81,6 +85,9 @@ def _fallback_match_text(facts: dict[str, Any]) -> str:
     worst_zones = facts.get("worstZones") or facts.get("zoneProblems") or []
     top_players = facts.get("topPlayers") or []
     weak_players = facts.get("weakPlayers") or []
+    side_breakdown = facts.get("sideBreakdown") or {}
+    round_patterns = facts.get("roundPatterns") or {}
+    utility_profile = facts.get("utilityProfile") or {}
 
     map_name = _short(summary.get("mapName") or facts.get("mapName"), "невідомій мапі")
     score = summary.get("score") or facts.get("score")
@@ -321,6 +328,10 @@ def generate_match_analysis_text(facts: dict[str, Any]) -> str:
 - Не вигадуй фактів.
 - Не додавай того, чого немає у facts JSON.
 - Якщо метрики нема — не згадуй її.
+- Якщо facts.matchStatus.completed = false, не пиши, що команда "виграла матч" або що це "фінальна перемога".
+- Для незавершеного або часткового рахунку формулюй це як "команда вела", "мала перевагу", "відрізок закінчився з рахунком", але не як завершений результат.
+- Якщо одна й та сама зона є і найактивнішою, і проблемною, поясни це причинно: команда часто грала через неї, але саме там і втрачала контроль.
+- Не подавай такі речі як логічну суперечність; подавай як tradeoff або точку ризику.
 - Без markdown-таблиць.
 - Пиши українською, живо, як нормальний розбір демки.
 
@@ -349,6 +360,21 @@ def generate_match_analysis_text(facts: dict[str, Any]) -> str:
 6. Що фіксити:
    - конкретні рекомендації для цієї команди
 
+Coach-style mode:
+- Write like a coach giving a post-match debrief, not like marketing or a school essay.
+- Every important claim should point back to a metric, pattern, side split, zone pattern, or utility pattern from facts.
+- If one point has both upside and downside, explain the tension in one place instead of praising and criticizing it separately.
+- Avoid filler, hype, and repeated paraphrases of the same issue.
+- Prefer short, direct paragraphs with actionable wording.
+
+Extra focus:
+- Use sideBreakdown to compare CT and T quality separately.
+- Use roundPatterns for opening conversion, comeback rate after opening death, and lost high-frag rounds.
+- Use zoneControl to explain map control, strongest zones, and repeated collapse zones.
+- Use utilityProfile to explain which grenade types worked best or worst in opening, mid, and late phases.
+- When possible, connect utility to map control and round conversion, not just raw damage.
+- If matchStatus.completed is false, describe the score as a partial segment, lead, or current edge, not a final match win.
+
 Facts JSON:
 {_safe_json(facts)}
 """.strip()
@@ -359,7 +385,7 @@ Facts JSON:
         return text
 
     fallback = _fallback_match_text(facts)
-    return f"{fallback}\n\n[Gemini fallback: {error}]"
+    return f"{fallback}\n\n[{_friendly_ai_fallback_note()}]"
 
 
 def generate_player_analysis_text(facts: dict[str, Any]) -> str:
@@ -394,7 +420,7 @@ Facts JSON:
         return text
 
     fallback = _fallback_player_text(facts)
-    return f"{fallback}\n\n[Gemini fallback: {error}]"
+    return f"{fallback}\n\n[{_friendly_ai_fallback_note()}]"
 
 
 def generate_analysis_text(kind: str, facts: dict[str, Any]) -> dict[str, Any]:
@@ -414,7 +440,7 @@ def generate_analysis_text(kind: str, facts: dict[str, Any]) -> dict[str, Any]:
 
     provider = "gemini"
 
-    if "[Gemini fallback:" in text:
+    if _friendly_ai_fallback_note() in text:
         provider = "fallback"
 
     return {
