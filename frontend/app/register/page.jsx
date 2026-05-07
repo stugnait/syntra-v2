@@ -1,8 +1,8 @@
 'use client';
 
-import { Suspense, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 
 const API = process.env.NEXT_PUBLIC_API_URL || '';
 const TEAL = 'oklch(0.72 0.17 195)';
@@ -22,30 +22,96 @@ const plans = [
   { label: 'Pro', price: '$20', desc: 'AI analysis + custom zones' },
 ];
 
-async function apiRequest(path, { method = 'GET', body } = {}) {
-  const response = await fetch(`${API}${path}`, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
-  return payload;
+async function apiRequest(path, { method = 'GET', body, token } = {}) {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = String(API || '').trim().replace(/\/$/, '');
+  const targets = [];
+
+  if (base) {
+    targets.push(`${base}${normalizedPath}`);
+  } else {
+    targets.push(normalizedPath);
+    targets.push(`http://127.0.0.1:8000${normalizedPath}`);
+    targets.push(`http://localhost:8000${normalizedPath}`);
+  }
+
+  let lastNetworkError = null;
+
+  for (const target of targets) {
+    try {
+      const response = await fetch(target, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
+      return payload;
+    } catch (error) {
+      const isNetworkError = error instanceof TypeError || /Failed to fetch|NetworkError/i.test(String(error?.message || ''));
+      if (!isNetworkError) throw error;
+      lastNetworkError = error;
+    }
+  }
+
+  throw new Error(lastNetworkError?.message || 'Failed to fetch');
+}
+
+function resolveNextPath(rawNext) {
+  const fallback = '/app';
+  const value = String(rawNext || '').trim();
+
+  if (!value) return fallback;
+
+  if (value.startsWith('/') && !value.startsWith('//')) {
+    if (value.startsWith('/login') || value.startsWith('/register')) return fallback;
+    return value;
+  }
+
+  try {
+    const parsed = new URL(value, window.location.origin);
+    if (parsed.origin !== window.location.origin) return fallback;
+    const nextPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (!nextPath.startsWith('/') || nextPath.startsWith('/login') || nextPath.startsWith('/register')) return fallback;
+    return nextPath;
+  } catch {
+    return fallback;
+  }
 }
 
 function RegisterForm() {
+  const router = useRouter();
   const params = useSearchParams();
   const intent = params.get('intent') || '';
-  const next = params.get('next') || '/app';
+  const next = useMemo(() => resolveNextPath(params.get('next')), [params]);
   const [form, setForm] = useState({ username: '', email: '', password: '', confirm: '' });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [checkingAuth, setCheckingAuth] = useState(true);
 
   const subtitle = useMemo(() => {
     if (intent === 'upload') return 'Create an account to save your demo and open the parsed review.';
     if (intent === 'faceit') return 'Create an account to connect FACEIT and import matches.';
     return 'Create your CS2 review workspace.';
   }, [intent]);
+
+  useEffect(() => {
+    const savedToken = window.localStorage.getItem('cs2-demo-token');
+    if (!savedToken) {
+      setCheckingAuth(false);
+      return;
+    }
+
+    apiRequest('/api/auth/me/', { token: savedToken })
+      .then(() => window.location.replace(next))
+      .catch(() => {
+        window.localStorage.removeItem('cs2-demo-token');
+        setCheckingAuth(false);
+      });
+  }, [next]);
 
   function update(field) {
     return (event) => setForm((prev) => ({ ...prev, [field]: event.target.value }));
@@ -68,13 +134,24 @@ function RegisterForm() {
         method: 'POST',
         body: { username: form.username, email: form.email, password: form.password },
       });
-      window.localStorage.setItem('cs2-demo-token', payload.token);
-      window.location.href = next;
+      if (!payload?.token) throw new Error('Registration succeeded but token is missing.');
+      try {
+        window.localStorage.setItem('cs2-demo-token', payload.token);
+      } catch {
+        // Keep going even if storage is temporarily unavailable.
+      }
+      await apiRequest('/api/auth/me/', { token: payload.token });
+      router.replace(next);
+      window.setTimeout(() => window.location.replace(next), 80);
     } catch (exc) {
       setError(exc.message || 'Registration failed.');
     } finally {
       setLoading(false);
     }
+  }
+
+  if (checkingAuth) {
+    return <main className="min-h-screen bg-background" />;
   }
 
   return (

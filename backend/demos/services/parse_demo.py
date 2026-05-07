@@ -452,41 +452,60 @@ def _parse_grenade_trajectories(parser: Any) -> list[dict[str, Any]]:
 
 def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: list[dict], tickrate: int) -> list[dict[str, Any]]:
     rounds: dict[int, dict[str, Any]] = {}
+    def _ensure_round_slot(rn: int) -> dict[str, Any]:
+        rounds.setdefault(rn, {"roundNum": rn, "_warmupSeen": False, "_liveSeen": False})
+        return rounds[rn]
+
+    def _mark_round_phase(round_row: dict[str, Any], row: dict[str, Any]) -> None:
+        if _is_warmup_row(row):
+            round_row["_warmupSeen"] = True
+        else:
+            round_row["_liveSeen"] = True
+
     for row in round_start:
         rn = _round_num(row)
         if rn <= 0:
             continue
-        rounds.setdefault(rn, {})
-        rounds[rn].update({
+        slot = _ensure_round_slot(rn)
+        _mark_round_phase(slot, row)
+        slot.update({
             "roundNum": rn,
             "start": _tick(row),
-            "isWarmup": bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row),
         })
     for row in freeze_end:
         rn = _round_num(row)
         if rn <= 0:
             continue
-        rounds.setdefault(rn, {"roundNum": rn})
-        rounds[rn]["freezeEnd"] = _tick(row)
-        rounds[rn]["isWarmup"] = bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row)
+        slot = _ensure_round_slot(rn)
+        _mark_round_phase(slot, row)
+        slot["freezeEnd"] = _tick(row)
     for row in round_end:
         rn = _round_num(row)
         if rn <= 0:
             continue
-        rounds.setdefault(rn, {"roundNum": rn})
-        rounds[rn].update({
+        slot = _ensure_round_slot(rn)
+        _mark_round_phase(slot, row)
+        slot.update({
             "end": _tick(row),
             "winner": _row_get(row, "winner", "round_win_status", "winner_name", "winning_side", default=""),
             "reason": _row_get(row, "reason", "round_win_reason", "end_reason", default=""),
-            "isWarmup": bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row),
         })
     if not rounds and round_end:
         for idx, row in enumerate(round_end, start=1):
-            rounds[idx] = {"roundNum": idx, "start": 0, "freezeEnd": 0, "end": _tick(row)}
+            rounds[idx] = {
+                "roundNum": idx,
+                "start": 0,
+                "freezeEnd": 0,
+                "end": _tick(row),
+                "_warmupSeen": False,
+                "_liveSeen": True,
+            }
     out = []
     for rn in sorted(rounds):
         r = rounds[rn]
         start = _i(r.get("start"), 0)
+        warmup_seen = bool(r.get("_warmupSeen"))
+        live_seen = bool(r.get("_liveSeen"))
         out.append({
             "roundNum": rn,
             "start": start,
@@ -495,7 +514,8 @@ def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: li
             "winner": _s(r.get("winner")) or "?",
             "reason": _s(r.get("reason")) or "?",
             "bombSite": r.get("bombSite"),
-            "isWarmup": bool(r.get("isWarmup")),
+            # Treat a round as warmup only when it contains no live events.
+            "isWarmup": warmup_seen and not live_seen,
         })
     return out
 
