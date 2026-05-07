@@ -11,5 +11,8 @@
     "react": "latest",
     "react-dom": "latest"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.2.4",
+    "tailwindcss": "^4.2.4"
+  }
 }
