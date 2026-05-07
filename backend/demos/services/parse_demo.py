@@ -402,8 +402,8 @@ def _detect_map_crop(image_path: Path | None) -> dict[str, int] | None:
 
 def _parse_events(parser: Any) -> dict[str, list[dict[str, Any]]]:
     event_specs = {
-        "kills": ("player_death", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "weapon"]),
-        "damages": ("player_hurt", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period"]),
+        "kills": ("player_death", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "weapon", "headshot", "is_headshot", "penetrated", "thrusmoke", "through_smoke", "attackerblind", "noscope", "revenge", "dominated", "wipe", "assistedflash"]),
+        "damages": ("player_hurt", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "weapon"]),
         "bomb_planted": ("bomb_planted", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time"]),
         "bomb_defused": ("bomb_defused", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time"]),
         "round_start": ("round_start", [], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "is_freeze_period"]),
