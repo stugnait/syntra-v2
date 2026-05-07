@@ -1,8 +1,8 @@
 import './globals.css';
 
 export const metadata = {
-  title: 'CS2 Demo Analyzer',
-  description: 'Upload CS2 demo, parse with Django/AWPy, view dashboard and radar.',
+  title: 'Syntra',
+  description: 'CS2 demo review with structured stats, radar replay, FACEIT import and tactical analysis.',
 };
 
 export default function RootLayout({ children }) {

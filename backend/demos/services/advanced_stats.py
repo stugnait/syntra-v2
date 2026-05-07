@@ -40,6 +40,14 @@ def _f(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _b(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return _s(value).lower() in {"1", "true", "yes", "y"}
+
+
 def _same(a: Any, b: Any) -> bool:
     return _s(a).lower() == _s(b).lower()
 
@@ -97,6 +105,14 @@ def _damage_amount(row: dict[str, Any]) -> float:
 
 def _damage_weapon(row: dict[str, Any]) -> str:
     return _s(_get(row, "weapon", "weapon_name", "weapon_originalowner_xuid", default="")).lower()
+
+
+def _weapon_fire_player(row: dict[str, Any]) -> str:
+    return _name(row, "user_name", "player_name", "name", "attacker_name")
+
+
+def _thrower_name(row: dict[str, Any]) -> str:
+    return _name(row, "user_name", "thrower_name", "player_name", "name", "attacker_name", "thrower")
 
 
 def _side_from_team_num(value: Any) -> str:
@@ -190,6 +206,25 @@ def _build_round_side_map(frames_by_round: dict[str, list[dict[str, Any]]]) -> d
     return {
         key: counter.most_common(1)[0][0]
         for key, counter in counters.items()
+        if counter
+    }
+
+
+def _build_player_steam_map(frames_by_round: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
+    counters: dict[str, Counter] = defaultdict(Counter)
+
+    for frames in (frames_by_round or {}).values():
+        for frame in frames or []:
+            for player in frame.get("players", []) or []:
+                name = _player_name(player)
+                steam_id = _s(player.get("steamId") or player.get("steamid") or player.get("player_steamid"))
+
+                if name and steam_id:
+                    counters[name][steam_id] += 1
+
+    return {
+        name: counter.most_common(1)[0][0]
+        for name, counter in counters.items()
         if counter
     }
 
@@ -332,6 +367,7 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
     round_nums = _rounds_from_result(result)
     total_rounds = max(1, len(round_nums))
     side_map = _build_round_side_map(frames_by_round)
+    steam_map = _build_player_steam_map(frames_by_round)
 
     names = set()
 
@@ -381,6 +417,14 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
     he_damage = Counter()
     molotov_damage = Counter()
     flash_assists = Counter()
+    headshot_kills = Counter()
+    shots_fired = Counter()
+    hits = Counter()
+    utility_throws = Counter()
+    smoke_throws = Counter()
+    flash_throws = Counter()
+    he_throws = Counter()
+    molotov_throws = Counter()
     multi_kills: dict[str, Counter] = defaultdict(Counter)
 
     kills_by_round: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -399,6 +443,8 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
             kills_count[attacker] += 1
             killed_rounds.setdefault(attacker, set()).add(rn)
             player_kills_by_round[(attacker, rn)] += 1
+            if _b(_get(kill, "headshot", "is_headshot", "head_shot", default=False)):
+                headshot_kills[attacker] += 1
 
             side = _infer_side(attacker, rn, kill, "attacker", side_map)
             if side in {"t", "ct"} and attacker in by_side:
@@ -446,6 +492,8 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
             continue
 
         damage_total[attacker] += amount
+        if weapon not in UTILITY_WEAPONS:
+            hits[attacker] += 1
 
         side = _infer_side(attacker, rn, damage, "attacker", side_map)
         if side in {"t", "ct"} and attacker in by_side:
@@ -457,6 +505,25 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
                 he_damage[attacker] += amount
             if "molotov" in weapon or "inc" in weapon or "inferno" in weapon:
                 molotov_damage[attacker] += amount
+
+    for fire in events.get("weaponFires") or events.get("weapon_fires") or []:
+        player_name = _weapon_fire_player(fire)
+        if _is_empty_player(player_name):
+            continue
+        shots_fired[player_name] += 1
+
+    for event_key, counter in (
+        ("smokes", smoke_throws),
+        ("flashbangs", flash_throws),
+        ("hegrenades", he_throws),
+        ("infernos", molotov_throws),
+    ):
+        for event in events.get(event_key) or []:
+            thrower = _thrower_name(event)
+            if _is_empty_player(thrower):
+                continue
+            counter[thrower] += 1
+            utility_throws[thrower] += 1
 
     enemies_flashed, flash_duration = _count_flash_events(events)
     trade_kills, traded_deaths = _find_trades(kills, side_map, tickrate)
@@ -490,6 +557,9 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
         opening_duels = int(opening_kills[name] + opening_deaths[name])
         opening_duel_winrate = round(opening_kills[name] / max(1, opening_duels) * 100, 1)
         survival_rate = round(len(survived_rounds) / rounds_played * 100, 1)
+        shots = int(shots_fired.get(name, 0))
+        hits_n = int(hits.get(name, 0))
+        headshots = int(headshot_kills.get(name, 0))
 
         side_split = {}
         for side in ("t", "ct"):
@@ -522,6 +592,7 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
         enriched = {
             **base,
             "name": name,
+            "steamId": _s(base.get("steamId") or base.get("steamid") or steam_map.get(name)),
             "roundsPlayed": rounds_played,
             "kills": kills_n,
             "deaths": deaths,
@@ -538,10 +609,22 @@ def enrich_result_with_advanced_stats(result: dict[str, Any]) -> dict[str, Any]:
             "openingKills": int(opening_kills[name]),
             "openingDeaths": int(opening_deaths[name]),
             "openingDuelWinrate": opening_duel_winrate,
+            "headshotKills": headshots,
+            "headshotRate": round(headshots / max(1, kills_n) * 100, 1),
+            "shotsFired": shots,
+            "hits": hits_n,
+            "accuracy": round(hits_n / max(1, shots) * 100, 1) if shots else 0,
             "tradeKills": int(trade_kills.get(name, 0)),
             "tradedDeaths": int(traded_deaths.get(name, 0)),
             "untradedDeaths": max(0, deaths - int(traded_deaths.get(name, 0))),
             "untradedDeathRate": round(max(0, deaths - int(traded_deaths.get(name, 0))) / max(1, deaths), 3),
+            "utilityThrows": int(utility_throws.get(name, 0)),
+            "grenadeThrows": {
+                "smoke": int(smoke_throws.get(name, 0)),
+                "flash": int(flash_throws.get(name, 0)),
+                "he": int(he_throws.get(name, 0)),
+                "molotov": int(molotov_throws.get(name, 0)),
+            },
             "utilityDamage": int(round(utility_damage.get(name, 0))),
             "heDamage": int(round(he_damage.get(name, 0))),
             "molotovDamage": int(round(molotov_damage.get(name, 0))),

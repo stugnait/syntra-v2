@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getMapCalibration } from "../../lib/mapCalibration";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "";
 const CANVAS_SIZE = 1024;
 
 const EMPTY_CALIBRATION = {

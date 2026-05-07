@@ -37,6 +37,23 @@ Open:
 http://localhost:3000
 ```
 
+### Ngrok
+
+For local sharing, expose the Next.js frontend, not Django directly:
+
+```bash
+ngrok http 3000
+```
+
+Keep `frontend/.env.local` like this so browser requests use the same ngrok origin and Next.js proxies API calls to Django:
+
+```txt
+NEXT_PUBLIC_API_URL=
+BACKEND_URL=http://127.0.0.1:8000
+```
+
+Restart `npm run dev` after changing `.env.local`.
+
 ## Важливо
 
 Parser тепер не AWPy, а `demoparser2`.

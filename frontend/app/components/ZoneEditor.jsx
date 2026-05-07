@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_API_URL || "";
 const CANVAS_SIZE = 1024;
 
 const EMPTY_CALIBRATION = {
@@ -456,9 +456,6 @@ export default function ZoneEditor({ token, data }) {
         const gamePoint = reverseProject(point.x, point.y);
 
         if (!gamePoint) {
-            console.log("ZoneEditor data:", data);
-            console.log("ZoneEditor mapData:", data?.mapData);
-
             setError(
                 `Не можу перевести canvas → game coordinates. ` +
                 `mapName=${data?.mapName || "unknown"}, ` +
@@ -735,7 +732,7 @@ export default function ZoneEditor({ token, data }) {
 
                 {message ? <div className="success">{message}</div> : null}
                 {error ? <div className="error">{error}</div> : null}
-                <details className="zone-json-debug" open>
+                <details className="zone-json-debug">
                     <summary>Map debug JSON</summary>
 
                     <pre>{JSON.stringify(mapDebug, null, 2)}</pre>

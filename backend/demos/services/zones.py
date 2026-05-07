@@ -577,6 +577,7 @@ def build_zone_stats(
     kills: list[dict[str, Any]],
     tickrate: int = 64,
     tick_step: int = 64,
+    rounds: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     zones = load_zones_for_map(map_name)
 
@@ -611,6 +612,16 @@ def build_zone_stats(
     round_stats: dict[tuple[str, int, str], dict[str, Any]] = {}
     seen_rounds: dict[tuple[str, str], set[int]] = defaultdict(set)
     previous_zone_by_player_round: dict[tuple[str, int], str | None] = {}
+    stats_start_by_round = {
+        int(row.get("roundNum") or 0): int(
+            row.get("statsStart")
+            or row.get("freezeEnd")
+            or row.get("start")
+            or 0
+        )
+        for row in rounds or []
+        if int(row.get("roundNum") or 0)
+    }
 
     # 1. Час / visits
     for round_key, frames in frames_by_round.items():
@@ -621,6 +632,10 @@ def build_zone_stats(
 
         for frame in frames:
             tick = int(frame.get("tick") or 0)
+            stats_start = stats_start_by_round.get(round_num, 0)
+
+            if stats_start and tick < stats_start:
+                continue
 
             for player in frame.get("players", []):
                 player_name = _player_name(player)

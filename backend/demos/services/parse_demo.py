@@ -20,6 +20,7 @@ except Exception:
         kills: list[dict[str, Any]],
         tickrate: int = 64,
         tick_step: int = 64,
+        rounds: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return {
             "zones": [],
@@ -137,6 +138,22 @@ def _tick(row: dict[str, Any]) -> int:
     return _i(_row_get(row, "tick", "game_tick", "start_tick", "start_tic", "start"))
 
 
+def _boolish(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return _s(value).lower() in {"1", "true", "yes", "y"}
+
+
+def _is_warmup_row(row: dict[str, Any]) -> bool:
+    return _boolish(_row_get(row, "is_warmup_period", "isWarmupPeriod", "warmup"))
+
+
+def _weapon(row: dict[str, Any]) -> str:
+    return _s(_row_get(row, "weapon", "weapon_name", "weaponName", default="")).lower()
+
+
 def _attacker(row: dict[str, Any]) -> str:
     return _s(_row_get(row, "attacker_name", "attacker", "attackerName", "attacker_player_name", "player_name"))
 
@@ -196,6 +213,25 @@ def _side(row: dict[str, Any], prefix: str = "") -> str:
     if "TERROR" in text or text in {"T", "2"}:
         return "T"
     return text
+
+
+def _winner_side(value: Any) -> str:
+    num = _i(value, 0)
+    if num == 3:
+        return "ct"
+    if num == 2:
+        return "t"
+
+    text = _s(value).lower()
+    if text in {"ct", "3", "3.0", "counter-terrorist", "counterterrorist", "counter_terrorist"}:
+        return "ct"
+    if text in {"t", "2", "2.0", "terrorist", "terrorists"}:
+        return "t"
+    if "ct" in text or "counter" in text:
+        return "ct"
+    if text.startswith("t") or "terror" in text:
+        return "t"
+    return ""
 
 
 def _time_label(tick: int, tickrate: int, round_start: int | None) -> str:
@@ -366,18 +402,20 @@ def _detect_map_crop(image_path: Path | None) -> dict[str, int] | None:
 
 def _parse_events(parser: Any) -> dict[str, list[dict[str, Any]]]:
     event_specs = {
-        "kills": ("player_death", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period"]),
+        "kills": ("player_death", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "weapon"]),
         "damages": ("player_hurt", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period"]),
         "bomb_planted": ("bomb_planted", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time"]),
         "bomb_defused": ("bomb_defused", ["X", "Y", "Z", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time"]),
         "round_start": ("round_start", [], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "is_freeze_period"]),
         "round_freeze_end": ("round_freeze_end", [], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period"]),
         "round_end": ("round_end", [], ["total_rounds_played", "game_time", "round_start_time", "round_win_status", "round_win_reason", "winner", "reason"]),
+        "player_spawns": ("player_spawn", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "is_warmup_period", "is_freeze_period"]),
         "smokes": ("smokegrenade_detonate", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time"]),
         "infernos": ("molotov_detonate", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time"]),
         "hegrenades": ("hegrenade_detonate", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time"]),
         "flashbangs": ("flashbang_detonate", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time"]),
         "blinds": ("player_blind", ["X", "Y", "Z", "team_name", "team_num"], ["total_rounds_played", "game_time", "flash_duration", "blind_duration"]),
+        "weapon_fires": ("weapon_fire", ["X", "Y", "Z", "yaw", "pitch", "last_place_name", "team_name", "team_num"], ["total_rounds_played", "game_time", "round_start_time", "weapon"]),
     }
     out: dict[str, list[dict[str, Any]]] = {}
     for key, (event_name, player_props, other_props) in event_specs.items():
@@ -385,9 +423,31 @@ def _parse_events(parser: Any) -> dict[str, list[dict[str, Any]]]:
             df = parser.parse_event(event_name, player=player_props, other=other_props)
             out[key] = _to_records(df)
         except Exception as exc:
+            optional_other_props = {"weapon", "is_freeze_period"}
+            optional_player_props = {"yaw", "pitch"}
+            fallback_other = [prop for prop in other_props if prop not in optional_other_props]
+            fallback_player = [prop for prop in player_props if prop not in optional_player_props]
+            if fallback_other != other_props or fallback_player != player_props:
+                try:
+                    df = parser.parse_event(event_name, player=fallback_player, other=fallback_other)
+                    out[key] = _to_records(df)
+                    continue
+                except Exception:
+                    pass
             print(f"[demoparser2 warn] parse_event({event_name}) failed: {exc}")
             out[key] = []
     return out
+
+
+def _parse_grenade_trajectories(parser: Any) -> list[dict[str, Any]]:
+    for extra in (["total_rounds_played"], None):
+        try:
+            df = parser.parse_grenades(extra=extra) if extra else parser.parse_grenades()
+            return _to_records(df)
+        except Exception as exc:
+            if extra is None:
+                print(f"[demoparser2 warn] parse_grenades failed: {exc}")
+    return []
 
 
 def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: list[dict], tickrate: int) -> list[dict[str, Any]]:
@@ -397,13 +457,18 @@ def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: li
         if rn <= 0:
             continue
         rounds.setdefault(rn, {})
-        rounds[rn].update({"roundNum": rn, "start": _tick(row)})
+        rounds[rn].update({
+            "roundNum": rn,
+            "start": _tick(row),
+            "isWarmup": bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row),
+        })
     for row in freeze_end:
         rn = _round_num(row)
         if rn <= 0:
             continue
         rounds.setdefault(rn, {"roundNum": rn})
         rounds[rn]["freezeEnd"] = _tick(row)
+        rounds[rn]["isWarmup"] = bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row)
     for row in round_end:
         rn = _round_num(row)
         if rn <= 0:
@@ -413,6 +478,7 @@ def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: li
             "end": _tick(row),
             "winner": _row_get(row, "winner", "round_win_status", "winner_name", "winning_side", default=""),
             "reason": _row_get(row, "reason", "round_win_reason", "end_reason", default=""),
+            "isWarmup": bool(rounds[rn].get("isWarmup")) or _is_warmup_row(row),
         })
     if not rounds and round_end:
         for idx, row in enumerate(round_end, start=1):
@@ -429,6 +495,7 @@ def _build_rounds(round_start: list[dict], freeze_end: list[dict], round_end: li
             "winner": _s(r.get("winner")) or "?",
             "reason": _s(r.get("reason")) or "?",
             "bombSite": r.get("bombSite"),
+            "isWarmup": bool(r.get("isWarmup")),
         })
     return out
 
@@ -438,8 +505,16 @@ def _parse_ticks(parser: Any, config: ParseConfig) -> list[dict[str, Any]]:
         "X", "Y", "Z", "health", "armor_value", "pitch", "yaw", "is_alive",
         "team_num", "player_name", "player_steamid", "last_place_name",
         "total_rounds_played", "is_freeze_period", "round_start_time",
+        "active_weapon_name", "active_weapon", "inventory_as_ids",
     ]
-    df = parser.parse_ticks(props)
+    try:
+        df = parser.parse_ticks(props)
+    except Exception:
+        df = parser.parse_ticks([
+            prop
+            for prop in props
+            if prop not in {"active_weapon_name", "active_weapon", "inventory_as_ids"}
+        ])
     rows = _to_records(df)
     if not rows:
         return []
@@ -469,6 +544,7 @@ def _extract_frames(ticks: list[dict[str, Any]], config: ParseConfig) -> dict[st
             "name": _row_get(row, "name", "player_name", "playerName", default="Player"),
             "side": side,
             "teamNum": _row_get(row, "team_num", "teamNum"),
+            "activeWeapon": _row_get(row, "active_weapon_name", "activeWeaponName", "active_weapon", "activeWeapon", default=""),
             "x": _f(x),
             "y": _f(y),
             "z": _f(_row_get(row, "Z", "z", default=0)),
@@ -488,6 +564,293 @@ def _extract_frames(ticks: list[dict[str, Any]], config: ParseConfig) -> dict[st
                 break
         frames_by_round[str(rn)] = frames
     return frames_by_round
+
+
+def _frame_bounds(frames: list[dict[str, Any]]) -> tuple[int, int]:
+    ticks = [_i(frame.get("tick")) for frame in frames or [] if _i(frame.get("tick")) > 0]
+    if not ticks:
+        return (0, 0)
+    return (min(ticks), max(ticks))
+
+
+def _round_players_seen(frames: list[dict[str, Any]]) -> tuple[int, set[str]]:
+    players: set[str] = set()
+    sides: set[str] = set()
+    for frame in frames or []:
+        for player in frame.get("players", []) or []:
+            name = _s(player.get("steamId") or player.get("name"))
+            side = _s(player.get("side")).lower()
+            team_num = _i(player.get("teamNum"), 0)
+            if name:
+                players.add(name)
+            if side in {"t", "ct"}:
+                sides.add(side)
+            elif team_num == 2:
+                sides.add("t")
+            elif team_num == 3:
+                sides.add("ct")
+    return len(players), sides
+
+
+def _spawn_start_for_round(spawns: list[dict[str, Any]], raw_round_num: int, fallback: int, tickrate: int) -> int:
+    ticks = sorted(
+        _tick(row)
+        for row in spawns or []
+        if _round_num(row) == raw_round_num and not _is_warmup_row(row) and _tick(row) > 0
+    )
+    if not ticks:
+        return fallback
+
+    first = ticks[0]
+    spawn_window = max(1, int(tickrate * 8))
+    burst = [tick for tick in ticks if tick - first <= spawn_window]
+    if len(burst) >= 4:
+        return max(burst)
+    return first
+
+
+def _alive_start_from_frames(frames: list[dict[str, Any]], fallback: int, tickrate: int) -> int:
+    search_until = fallback + int(tickrate * 35) if fallback else 0
+    for frame in sorted(frames or [], key=lambda item: _i(item.get("tick"))):
+        tick = _i(frame.get("tick"))
+        if fallback and tick < fallback:
+            continue
+        if search_until and tick > search_until:
+            break
+
+        alive = 0
+        sides: set[str] = set()
+        for player in frame.get("players", []) or []:
+            if not bool(player.get("isAlive", True)):
+                continue
+            side = _s(player.get("side")).lower()
+            team_num = _i(player.get("teamNum"), 0)
+            if side in {"t", "ct"}:
+                sides.add(side)
+            elif team_num == 2:
+                sides.add("t")
+            elif team_num == 3:
+                sides.add("ct")
+            alive += 1
+
+        if alive >= 6 and len(sides) >= 2:
+            return tick
+
+    return fallback
+
+
+def _round_activity_sets(events: dict[str, list[dict[str, Any]]]) -> tuple[set[int], set[int], set[int]]:
+    any_activity: set[int] = set()
+    non_knife_activity: set[int] = set()
+    objective_activity: set[int] = set()
+    weapons_by_round: dict[int, set[str]] = defaultdict(set)
+
+    for key in ("kills", "damages", "bomb_planted", "bomb_defused", "smokes", "infernos", "hegrenades", "flashbangs", "blinds", "weapon_fires"):
+        for row in events.get(key, []) or []:
+            if _is_warmup_row(row):
+                continue
+            rn = _round_num(row)
+            if rn <= 0:
+                continue
+            any_activity.add(rn)
+
+            weapon = _weapon(row)
+            if weapon:
+                weapons_by_round[rn].add(weapon)
+            if key in {"bomb_planted", "bomb_defused", "smokes", "infernos", "hegrenades", "flashbangs", "blinds"}:
+                objective_activity.add(rn)
+                non_knife_activity.add(rn)
+            elif weapon and "knife" not in weapon and "bayonet" not in weapon:
+                non_knife_activity.add(rn)
+            elif key in {"kills", "damages"} and not weapon:
+                non_knife_activity.add(rn)
+
+    for rn, weapons in weapons_by_round.items():
+        if rn in objective_activity:
+            continue
+        if weapons and all("knife" in weapon or "bayonet" in weapon for weapon in weapons):
+            non_knife_activity.discard(rn)
+
+    knife_only_activity = {
+        rn
+        for rn, weapons in weapons_by_round.items()
+        if weapons and all("knife" in weapon or "bayonet" in weapon for weapon in weapons)
+    } - objective_activity
+
+    return any_activity, non_knife_activity, knife_only_activity
+
+
+def _event_is_inside_round(row: dict[str, Any], bounds: dict[int, dict[str, Any]]) -> bool:
+    rn = _round_num(row)
+    tick = _tick(row)
+    bound = bounds.get(rn)
+    if not bound:
+        return False
+    if not tick:
+        return True
+    end = _i(bound.get("end"))
+    return tick >= _i(bound.get("start")) and (not end or tick <= end)
+
+
+def _remap_rows_to_match_rounds(
+    rows: list[dict[str, Any]],
+    round_map: dict[int, int],
+    bounds: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    out = []
+    for row in rows or []:
+        if _is_warmup_row(row):
+            continue
+        raw_round = _round_num(row)
+        if raw_round not in round_map or not _event_is_inside_round(row, bounds):
+            continue
+        copied = dict(row)
+        copied["rawRoundNum"] = raw_round
+        copied["roundNum"] = round_map[raw_round]
+        copied["roundNumber"] = round_map[raw_round]
+        copied["round_num"] = round_map[raw_round]
+        out.append(copied)
+    return out
+
+
+def _normalize_match_rounds(
+    rounds: list[dict[str, Any]],
+    frames_by_round: dict[str, list[dict[str, Any]]],
+    ticks: list[dict[str, Any]],
+    events: dict[str, list[dict[str, Any]]],
+    tickrate: int,
+) -> dict[str, Any]:
+    any_activity, non_knife_activity, knife_only_activity = _round_activity_sets(events)
+
+    raw_rounds = {_i(row.get("roundNum")): dict(row) for row in rounds or [] if _i(row.get("roundNum")) > 0}
+    for key in frames_by_round.keys():
+        rn = _i(key)
+        if rn > 0:
+            raw_rounds.setdefault(rn, {"roundNum": rn})
+
+    valid_raw_rounds: list[int] = []
+    bounds: dict[int, dict[str, Any]] = {}
+    skipped: list[dict[str, Any]] = []
+
+    for raw_round in sorted(raw_rounds):
+        row = raw_rounds[raw_round]
+        frames = frames_by_round.get(str(raw_round)) or []
+        frame_first, frame_last = _frame_bounds(frames)
+        fallback_start = _i(row.get("start")) or frame_first
+        start = _spawn_start_for_round(events.get("player_spawns", []), raw_round, fallback_start, tickrate)
+        start = max(start, _alive_start_from_frames(frames, fallback_start, tickrate))
+        end = _i(row.get("end")) or frame_last
+        if end and start and end < start:
+            end = frame_last if frame_last >= start else 0
+
+        duration = (max(end, frame_last) - start) / max(1, tickrate) if start else 0.0
+        player_count, sides = _round_players_seen(frames)
+        has_activity = raw_round in any_activity
+        has_non_knife = raw_round in non_knife_activity
+        usable_frame_count = sum(
+            1
+            for frame in frames
+            if _i(frame.get("tick")) >= start and (not end or _i(frame.get("tick")) <= end)
+        )
+
+        skip_reason = ""
+        if bool(row.get("isWarmup")):
+            skip_reason = "warmup"
+        elif usable_frame_count < 20 and not has_non_knife:
+            skip_reason = "too_few_frames"
+        elif raw_round in knife_only_activity and duration < 35:
+            skip_reason = "knife_only"
+        elif not has_activity and duration < 20:
+            skip_reason = "short_empty_round"
+        elif player_count < 6 and not has_activity:
+            skip_reason = "not_enough_players"
+        elif len(sides) < 2 and not has_activity:
+            skip_reason = "not_a_team_round"
+
+        if skip_reason:
+            skipped.append({
+                "rawRoundNum": raw_round,
+                "reason": skip_reason,
+                "duration": round(duration, 2),
+                "frames": usable_frame_count,
+            })
+            continue
+
+        freeze_end = _i(row.get("freezeEnd")) or (start + int(tickrate * 15))
+        if freeze_end < start:
+            freeze_end = start + int(tickrate * 15)
+        stats_start = max(freeze_end, start + int(tickrate * 15))
+
+        bounds[raw_round] = {
+            **row,
+            "rawRoundNum": raw_round,
+            "start": start,
+            "freezeEnd": freeze_end,
+            "statsStart": stats_start,
+            "end": end,
+            "durationSeconds": round(max(0, (end - start) / max(1, tickrate)) if end else duration, 2),
+        }
+        valid_raw_rounds.append(raw_round)
+
+    round_map = {raw_round: index for index, raw_round in enumerate(valid_raw_rounds, start=1)}
+    replay_ends: dict[int, int] = {}
+    for index, raw_round in enumerate(valid_raw_rounds):
+        frames = frames_by_round.get(str(raw_round)) or []
+        _, frame_last = _frame_bounds(frames)
+        next_start = 0
+        if index + 1 < len(valid_raw_rounds):
+            next_start = _i(bounds[valid_raw_rounds[index + 1]].get("start"))
+        replay_end = frame_last
+        if next_start:
+            replay_end = min(frame_last, next_start - 1) if frame_last else next_start - 1
+        replay_ends[raw_round] = max(_i(bounds[raw_round].get("end")), replay_end)
+
+    normalized_rounds = []
+    normalized_frames: dict[str, list[dict[str, Any]]] = {}
+
+    for raw_round in valid_raw_rounds:
+        match_round = round_map[raw_round]
+        bound = bounds[raw_round]
+        start = _i(bound.get("start"))
+        end = _i(bound.get("end"))
+        replay_end = replay_ends.get(raw_round) or end
+
+        frames = []
+        for frame in frames_by_round.get(str(raw_round), []) or []:
+            tick = _i(frame.get("tick"))
+            if tick < start or (replay_end and tick > replay_end):
+                continue
+            copied = dict(frame)
+            copied["rawRoundNum"] = raw_round
+            copied["roundNum"] = match_round
+            frames.append(copied)
+
+        normalized_frames[str(match_round)] = frames
+        normalized_rounds.append({
+            **bound,
+            "roundNum": match_round,
+            "rawRoundNum": raw_round,
+            "replayEnd": replay_end,
+        })
+
+    normalized_events = {
+        key: _remap_rows_to_match_rounds(rows, round_map, bounds)
+        for key, rows in (events or {}).items()
+    }
+    normalized_ticks = _remap_rows_to_match_rounds(ticks, round_map, bounds)
+
+    return {
+        "rounds": normalized_rounds,
+        "framesByRound": normalized_frames,
+        "ticks": normalized_ticks,
+        "events": normalized_events,
+        "debug": {
+            "rawRounds": sorted(raw_rounds.keys()),
+            "keptRawRounds": valid_raw_rounds,
+            "roundMap": round_map,
+            "skipped": skipped,
+        },
+    }
 
 
 def _grenade_flight_seconds(grenade_type: str) -> float:
@@ -671,12 +1034,88 @@ def _make_fake_grenade_arc(
     return points
 
 
+def _grenade_row_type(row: dict[str, Any]) -> str:
+    return _s(_row_get(row, "grenade_type", "grenadeType", "type", "weapon", "weapon_name", default="grenade")).lower()
+
+
+def _grenade_row_id(row: dict[str, Any], fallback: int) -> str:
+    return _s(
+        _row_get(
+            row,
+            "entity_id",
+            "entityId",
+            "projectile_id",
+            "projectileId",
+            "grenade_id",
+            "grenadeId",
+            "throw_id",
+            "throwId",
+            default=f"grenade-{fallback}",
+        )
+    )
+
+
+def _build_real_grenade_tracks(rows: list[dict[str, Any]], max_points: int) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
+
+    for index, row in enumerate(rows or []):
+        round_num = _round_num(row)
+        tick = _tick(row)
+        x = _row_get(row, "X", "x", "pos_x", "position_x")
+        y = _row_get(row, "Y", "y", "pos_y", "position_y")
+
+        if round_num <= 0 or tick <= 0 or x is None or y is None:
+            continue
+
+        grouped[(round_num, _grenade_row_id(row, index))].append(row)
+
+    by_round: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for (round_num, entity_id), items in grouped.items():
+        points = []
+        for row in sorted(items, key=_tick):
+            x = _row_get(row, "X", "x", "pos_x", "position_x")
+            y = _row_get(row, "Y", "y", "pos_y", "position_y")
+            z = _row_get(row, "Z", "z", "pos_z", "position_z", default=0)
+            points.append({
+                "tick": _tick(row),
+                "x": _f(x),
+                "y": _f(y),
+                "z": _f(z),
+            })
+            if len(points) >= max_points:
+                break
+
+        if len(points) < 2:
+            continue
+
+        first = items[0]
+        by_round[str(round_num)].append({
+            "entityId": entity_id,
+            "type": _grenade_row_type(first),
+            "thrower": _event_thrower_name(first),
+            "throwerSource": "parse_grenades",
+            "startTick": points[0]["tick"],
+            "endTick": points[-1]["tick"],
+            "points": points,
+            "detonation": points[-1],
+            "source": "real_projectile_ticks",
+        })
+
+    for round_key in by_round:
+        by_round[round_key].sort(key=lambda track: _i(track.get("startTick")))
+
+    return dict(by_round)
+
+
 def _build_grenade_tracks(
     events: dict[str, list[dict[str, Any]]],
     frames_by_round: dict[str, list[dict[str, Any]]] | None = None,
     tickrate: int = 64,
+    max_points: int = 500,
 ) -> dict[str, list[dict[str, Any]]]:
     by_round: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    real_tracks = _build_real_grenade_tracks(events.get("grenade_trajectories", []), max_points=max_points)
 
     event_type_map = {
         "smokes": "smoke",
@@ -697,6 +1136,10 @@ def _build_grenade_tracks(
             z = _row_get(row, "Z", "z", "user_Z", "user_z", "grenade_Z", "grenade_z", default=0)
 
             if round_num <= 0 or detonation_tick <= 0 or x is None or y is None:
+                continue
+
+            existing_tracks = real_tracks.get(str(round_num)) or []
+            if any(abs(_i(track.get("endTick")) - detonation_tick) <= max(8, tickrate // 4) for track in existing_tracks):
                 continue
 
             end_x = _f(x)
@@ -764,7 +1207,181 @@ def _build_grenade_tracks(
     for round_key in by_round:
         by_round[round_key].sort(key=lambda track: _i(track.get("startTick")))
 
+    for round_key, tracks in real_tracks.items():
+        by_round[round_key].extend(tracks)
+        by_round[round_key].sort(key=lambda track: _i(track.get("startTick")))
+
     return dict(by_round)
+
+
+def _player_identity(player: dict[str, Any]) -> str:
+    return _s(player.get("steamId") or player.get("steamid") or player.get("name")).lower()
+
+
+def _team_roster_from_frames(frames_by_round: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
+    first_frame = None
+    for round_key in sorted(frames_by_round.keys(), key=lambda x: _i(x)):
+        for frame in frames_by_round.get(round_key) or []:
+            players = frame.get("players") or []
+            sides = {_s(player.get("side")).lower() for player in players}
+            if len(players) >= 6 and {"ct", "t"}.issubset(sides):
+                first_frame = frame
+                break
+        if first_frame:
+            break
+
+    roster: dict[str, str] = {}
+    if not first_frame:
+        return roster
+
+    for player in first_frame.get("players", []) or []:
+        key = _player_identity(player)
+        side = _s(player.get("side")).lower()
+        if not key:
+            continue
+        if side == "ct":
+            roster[key] = "team_a"
+        elif side == "t":
+            roster[key] = "team_b"
+
+    return roster
+
+
+def _round_team_sides(
+    frames_by_round: dict[str, list[dict[str, Any]]],
+    roster: dict[str, str],
+) -> dict[int, dict[str, str]]:
+    counters: dict[int, dict[str, defaultdict[str, int]]] = defaultdict(
+        lambda: {
+            "team_a": defaultdict(int),
+            "team_b": defaultdict(int),
+        }
+    )
+
+    for round_key, frames in (frames_by_round or {}).items():
+        round_num = _i(round_key)
+        if round_num <= 0:
+            continue
+        for frame in frames or []:
+            for player in frame.get("players", []) or []:
+                team_key = roster.get(_player_identity(player))
+                side = _s(player.get("side")).lower()
+                if team_key in {"team_a", "team_b"} and side in {"ct", "t"}:
+                    counters[round_num][team_key][side] += 1
+
+    out: dict[int, dict[str, str]] = {}
+    for round_num, team_counters in counters.items():
+        round_sides = {}
+        for team_key, side_counter in team_counters.items():
+            if side_counter:
+                round_sides[team_key] = max(side_counter.items(), key=lambda item: item[1])[0]
+        if len(round_sides) == 1:
+            known_team, known_side = next(iter(round_sides.items()))
+            other_team = "team_b" if known_team == "team_a" else "team_a"
+            round_sides[other_team] = "t" if known_side == "ct" else "ct"
+        if round_sides.get("team_a") and round_sides.get("team_a") == round_sides.get("team_b"):
+            continue
+        if round_sides:
+            out[round_num] = round_sides
+    return out
+
+
+def _build_match_score(
+    rounds: list[dict[str, Any]],
+    frames_by_round: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    roster = _team_roster_from_frames(frames_by_round)
+    sides_by_round = _round_team_sides(frames_by_round, roster)
+    score = {"team_a": 0, "team_b": 0}
+    round_scores: dict[int, dict[str, Any]] = {}
+
+    for row in sorted(rounds or [], key=lambda item: _i(item.get("roundNum"))):
+        if max(score["team_a"], score["team_b"]) >= 13:
+            break
+        round_num = _i(row.get("roundNum"))
+        winner_side = _winner_side(row.get("winner") or row.get("winningSide") or row.get("winnerSide"))
+        winner_team = ""
+
+        for team_key, side in (sides_by_round.get(round_num) or {}).items():
+            if side == winner_side:
+                winner_team = team_key
+                break
+
+        before = dict(score)
+        if winner_team in score:
+            score[winner_team] += 1
+        after = dict(score)
+
+        round_scores[round_num] = {
+            "winnerSide": winner_side,
+            "winnerTeam": winner_team,
+            "teamSides": sides_by_round.get(round_num) or {},
+            "scoreBefore": {
+                **before,
+                "label": f"{before['team_a']}:{before['team_b']}",
+            },
+            "scoreAfter": {
+                **after,
+                "label": f"{after['team_a']}:{after['team_b']}",
+            },
+        }
+
+    return {
+        "team_a": score["team_a"],
+        "team_b": score["team_b"],
+        "ct": score["team_a"],
+        "t": score["team_b"],
+        "label": f"{score['team_a']}:{score['team_b']}",
+        "total": score["team_a"] + score["team_b"],
+        "teams": {
+            "team_a": "Team A",
+            "team_b": "Team B",
+        },
+        "rounds": round_scores,
+    }
+
+
+def _apply_round_scores(rounds: list[dict[str, Any]], score: dict[str, Any]) -> list[dict[str, Any]]:
+    round_scores = score.get("rounds") or {}
+    out = []
+    for row in rounds or []:
+        round_num = _i(row.get("roundNum"))
+        extra = round_scores.get(round_num) or {}
+        out.append({**row, **extra})
+    return out
+
+
+def _match_win_round(score: dict[str, Any]) -> int:
+    for round_num, row in sorted((score.get("rounds") or {}).items(), key=lambda item: _i(item[0])):
+        after = row.get("scoreAfter") or {}
+        if max(_i(after.get("team_a")), _i(after.get("team_b"))) >= 13:
+            return _i(round_num)
+    return 0
+
+
+def _trim_to_match_win(
+    rounds: list[dict[str, Any]],
+    frames_by_round: dict[str, list[dict[str, Any]]],
+    events: dict[str, list[dict[str, Any]]],
+    ticks: list[dict[str, Any]],
+    score: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    win_round = _match_win_round(score)
+    if not win_round:
+        return rounds, frames_by_round, events, ticks
+
+    trimmed_rounds = [row for row in rounds or [] if _i(row.get("roundNum")) <= win_round]
+    trimmed_frames = {
+        key: value
+        for key, value in (frames_by_round or {}).items()
+        if _i(key) <= win_round
+    }
+    trimmed_events = {
+        key: [row for row in rows or [] if _round_num(row) <= win_round]
+        for key, rows in (events or {}).items()
+    }
+    trimmed_ticks = [row for row in ticks or [] if _round_num(row) <= win_round]
+    return trimmed_rounds, trimmed_frames, trimmed_events, trimmed_ticks
 
 
 def _player_names(kills: list[dict], damages: list[dict], ticks: list[dict]) -> list[str]:
@@ -927,12 +1544,20 @@ def _build_round_summaries(rounds: list[dict], kills: list[dict], damages: list[
             })
         out.append({
             "roundNum": rn,
+            "rawRoundNum": r.get("rawRoundNum"),
             "start": _i(r.get("start")),
             "freezeEnd": _i(r.get("freezeEnd") or r.get("start")),
+            "statsStart": _i(r.get("statsStart") or r.get("freezeEnd") or r.get("start")),
             "end": _i(r.get("end")),
+            "replayEnd": _i(r.get("replayEnd") or r.get("end")),
             "winner": r.get("winner") or "?",
+            "winnerSide": r.get("winnerSide") or _winner_side(r.get("winner")),
+            "winnerTeam": r.get("winnerTeam") or "",
             "reason": r.get("reason") or "?",
             "bombSite": r.get("bombSite"),
+            "scoreBefore": r.get("scoreBefore") or {},
+            "scoreAfter": r.get("scoreAfter") or {},
+            "teamSides": r.get("teamSides") or {},
             "players": player_rows,
         })
     return out
@@ -962,6 +1587,7 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
 
     report(35, "extracting_events")
     event_rows = _parse_events(parser)
+    event_rows["grenade_trajectories"] = _parse_grenade_trajectories(parser)
     kills = event_rows.get("kills", [])
     damages = event_rows.get("damages", [])
     bomb = event_rows.get("bomb_planted", []) + event_rows.get("bomb_defused", [])
@@ -970,17 +1596,48 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
     ticks = _parse_ticks(parser, config)
 
     report(65, "building_radar_frames")
-    rounds_base = _build_rounds(event_rows.get("round_start", []), event_rows.get("round_freeze_end", []), event_rows.get("round_end", []), tickrate)
-    frames_by_round = _extract_frames(ticks, config)
+    rounds_raw = _build_rounds(event_rows.get("round_start", []), event_rows.get("round_freeze_end", []), event_rows.get("round_end", []), tickrate)
+    frames_raw = _extract_frames(ticks, config)
+
+    normalization = _normalize_match_rounds(
+        rounds=rounds_raw,
+        frames_by_round=frames_raw,
+        ticks=ticks,
+        events=event_rows,
+        tickrate=tickrate,
+    )
+    rounds_base = normalization["rounds"]
+    frames_by_round = normalization["framesByRound"]
+    ticks = normalization["ticks"]
+    event_rows = normalization["events"]
+    kills = event_rows.get("kills", [])
+    damages = event_rows.get("damages", [])
+    bomb = event_rows.get("bomb_planted", []) + event_rows.get("bomb_defused", [])
+
+    initial_score = _build_match_score(rounds_base, frames_by_round)
+    rounds_base, frames_by_round, event_rows, ticks = _trim_to_match_win(
+        rounds_base,
+        frames_by_round,
+        event_rows,
+        ticks,
+        initial_score,
+    )
+    kills = event_rows.get("kills", [])
+    damages = event_rows.get("damages", [])
+    bomb = event_rows.get("bomb_planted", []) + event_rows.get("bomb_defused", [])
+
     grenades_by_round = _build_grenade_tracks(
         events=event_rows,
         frames_by_round=frames_by_round,
         tickrate=tickrate,
+        max_points=config.max_grenade_points_per_track,
     )
 
     report(72, "attaching_zones")
     zone_attach_result = attach_zones_to_frames(map_name, frames_by_round)
     frames_by_round = zone_attach_result["framesByRound"]
+    match_score = _build_match_score(rounds_base, frames_by_round)
+    rounds_base = _apply_round_scores(rounds_base, match_score)
 
     zone_stats_result = build_zone_stats(
         map_name=map_name,
@@ -988,6 +1645,7 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
         kills=kills,
         tickrate=tickrate,
         tick_step=config.tick_step,
+        rounds=rounds_base,
     )
 
     report(78, "building_dashboard")
@@ -1007,6 +1665,11 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
         "header": header,
         "parser": "demoparser2",
         "mapData": map_data,
+        "score": {
+            key: value
+            for key, value in match_score.items()
+            if key != "rounds"
+        },
         "hasMapImage": map_image is not None,
         "autoMapCrop": None,
         "rounds": round_summaries,
@@ -1022,6 +1685,8 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
             "hegrenades": event_rows.get("hegrenades", []),
             "flashbangs": event_rows.get("flashbangs", []),
             "blinds": event_rows.get("blinds", []),
+            "weaponFires": event_rows.get("weapon_fires", []),
+            "grenadeTrajectories": event_rows.get("grenade_trajectories", []),
         },
         "zones": zone_stats_result.get("zones", []),
         "zoneStatsByPlayer": zone_stats_result.get("zoneStatsByPlayer", {}),
@@ -1058,5 +1723,6 @@ def parse_demo_file(path: Path, original_filename: str, tick_step: int = 64, pro
                 if track.get("source") == "detonation_only"
             ),
         },
+        "roundNormalization": normalization.get("debug", {}),
         "config": config.to_dict(),
     })

@@ -3,3 +3,4 @@ django-cors-headers>=4.3
 pandas>=2.0
 demoparser2>=0.41.2
 Pillow>=10.0
+zstandard>=0.22
