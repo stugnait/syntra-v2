@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import threading
+import time
 import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone as datetime_timezone
@@ -15,7 +17,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.core.files import File
 from django.core.files.base import ContentFile
-from django.db import close_old_connections
+from django.db import OperationalError, close_old_connections
 from django.http import FileResponse, HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -152,6 +154,7 @@ except Exception:
         }
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 def _json_body(request) -> dict[str, Any]:
@@ -250,6 +253,29 @@ def _summary_int(value: Any, default: int = 0) -> int:
             return int(float(value))
         except Exception:
             return default
+
+
+def _is_sqlite_locked(error: Exception) -> bool:
+    message = str(error).lower()
+    return 'database is locked' in message or 'database table is locked' in message
+
+
+def _retry_locked(operation, *, attempts: int = 5, initial_delay: float = 0.15):
+    last_error = None
+
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except OperationalError as exc:
+            if not _is_sqlite_locked(exc):
+                raise
+            last_error = exc
+            time.sleep(initial_delay * (attempt + 1))
+
+    if last_error is not None:
+        raise last_error
+
+    return None
 
 
 def _round_winner_side(value: Any) -> str:
@@ -840,10 +866,12 @@ def _run_parse_job(job_id: str):
     job = DemoJob.objects.get(id=job_id)
 
     def progress(value: int, stage: str):
-        DemoJob.objects.filter(id=job_id).update(
-            status=DemoJob.Status.PROCESSING,
-            progress=max(0, min(99, int(value))),
-            stage=stage,
+        _retry_locked(
+            lambda: DemoJob.objects.filter(id=job_id).update(
+                status=DemoJob.Status.PROCESSING,
+                progress=max(0, min(99, int(value))),
+                stage=stage,
+            )
         )
 
     try:
@@ -858,23 +886,33 @@ def _run_parse_job(job_id: str):
 
         result = enrich_result_with_advanced_stats(result)
 
-        DemoJob.objects.filter(id=job_id).update(
-            status=DemoJob.Status.DONE,
-            progress=100,
-            stage='done',
-            error_message='',
-            result=result,
+        _retry_locked(
+            lambda: DemoJob.objects.filter(id=job_id).update(
+                status=DemoJob.Status.DONE,
+                progress=100,
+                stage='done',
+                error_message='',
+                result=result,
+            )
         )
 
         job.refresh_from_db()
-        save_match_player_stats(job, result)
+        try:
+            save_match_player_stats(job, result)
+        except Exception as stats_exc:
+            logger.warning('Player stats save failed for job %s: %s', job_id, stats_exc)
     except Exception as exc:
-        DemoJob.objects.filter(id=job_id).update(
-            status=DemoJob.Status.ERROR,
-            progress=100,
-            stage='error',
-            error_message=str(exc),
-        )
+        try:
+            _retry_locked(
+                lambda: DemoJob.objects.filter(id=job_id).update(
+                    status=DemoJob.Status.ERROR,
+                    progress=100,
+                    stage='error',
+                    error_message=str(exc),
+                )
+            )
+        except Exception:
+            logger.exception('Failed to mark demo job %s as error after parse failure', job_id)
     finally:
         close_old_connections()
 

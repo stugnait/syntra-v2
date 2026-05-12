@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import logging
+import time
 from collections import Counter, defaultdict
 from typing import Any
 
+from django.db import OperationalError
+
 from demos.models import MatchPlayerStats
+
+logger = logging.getLogger(__name__)
 
 UTILITY_WEAPONS = {
     "hegrenade",
@@ -38,6 +44,29 @@ def _f(value: Any, default: float = 0.0) -> float:
         return float(value)
     except Exception:
         return default
+
+
+def _is_sqlite_locked(error: Exception) -> bool:
+    message = str(error).lower()
+    return 'database is locked' in message or 'database table is locked' in message
+
+
+def _retry_locked(operation, *, attempts: int = 5, initial_delay: float = 0.15):
+    last_error = None
+
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except OperationalError as exc:
+            if not _is_sqlite_locked(exc):
+                raise
+            last_error = exc
+            time.sleep(initial_delay * (attempt + 1))
+
+    if last_error is not None:
+        raise last_error
+
+    return None
 
 
 def _b(value: Any) -> bool:
@@ -657,27 +686,35 @@ def save_match_player_stats(job, result: dict[str, Any]) -> None:
     players = result.get("players") or []
     seen_names = []
 
-    for player in players:
-        name = _s(player.get("name")) or "unknown"
-        seen_names.append(name)
+    try:
+        for player in players:
+            name = _s(player.get("name")) or "unknown"
+            seen_names.append(name)
 
-        MatchPlayerStats.objects.update_or_create(
-            job=job,
-            player_name=name,
-            defaults={
-                "steam_id": _s(player.get("steamId") or player.get("steamid")),
-                "team_name": _s(player.get("team") or player.get("teamName")),
-                "kills": _i(player.get("kills")),
-                "deaths": _i(player.get("deaths")),
-                "assists": _i(player.get("assists")),
-                "kd": _f(player.get("kd")),
-                "adr": _f(player.get("adr")),
-                "rating2": _f(player.get("rating2")),
-                "impact": _f(player.get("impact")),
-                "kast": _f(player.get("kast")),
-                "metrics": player,
-            },
-        )
+            _retry_locked(
+                lambda: MatchPlayerStats.objects.update_or_create(
+                    job=job,
+                    player_name=name,
+                    defaults={
+                        "steam_id": _s(player.get("steamId") or player.get("steamid")),
+                        "team_name": _s(player.get("team") or player.get("teamName")),
+                        "kills": _i(player.get("kills")),
+                        "deaths": _i(player.get("deaths")),
+                        "assists": _i(player.get("assists")),
+                        "kd": _f(player.get("kd")),
+                        "adr": _f(player.get("adr")),
+                        "rating2": _f(player.get("rating2")),
+                        "impact": _f(player.get("impact")),
+                        "kast": _f(player.get("kast")),
+                        "metrics": player,
+                    },
+                )
+            )
 
-    if seen_names:
-        MatchPlayerStats.objects.filter(job=job).exclude(player_name__in=seen_names).delete()
+        if seen_names:
+            _retry_locked(lambda: MatchPlayerStats.objects.filter(job=job).exclude(player_name__in=seen_names).delete())
+    except OperationalError as exc:
+        if _is_sqlite_locked(exc):
+            logger.warning("Skipping player stats save for job %s because SQLite is locked", getattr(job, "id", "?"))
+            return
+        raise

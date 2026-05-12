@@ -501,17 +501,20 @@ def _team_side_breakdown(result: dict[str, Any], team: dict[str, Any]) -> dict[s
     }
 
 
-def _team_round_patterns(result: dict[str, Any], team_key: str, rosters: list[dict[str, Any]]) -> dict[str, Any]:
+def _team_round_patterns(
+    result: dict[str, Any],
+    team_key: str,
+    rosters: list[dict[str, Any]],
+    allowed_rounds: set[int] | None = None,
+) -> dict[str, Any]:
     by_player = _team_by_player(rosters)
     score = _team_score(result, rosters)
-    match_status = _match_status(score)
-    match_status = _match_status(score)
     round_winners = {row["round"]: row for row in (score.get("roundWinners") or [])}
     kills_by_round = defaultdict(list)
 
     for kill in (result.get("events") or {}).get("kills") or []:
         round_num = _round_num(kill)
-        if round_num:
+        if round_num and (allowed_rounds is None or round_num in allowed_rounds):
             kills_by_round[round_num].append(kill)
 
     summary = {
@@ -595,6 +598,15 @@ def _team_round_patterns(result: dict[str, Any], team_key: str, rosters: list[di
     return summary
 
 
+def _rounds_for_team_side(result: dict[str, Any], rosters: list[dict[str, Any]], team_key: str, side: str) -> set[int]:
+    round_sides = _round_side_map(result, rosters)
+    return {
+        round_num
+        for round_num, team_map in round_sides.items()
+        if _s(team_map.get(team_key)).lower() == side
+    }
+
+
 def _aggregate_team_zones(result: dict[str, Any], team: dict[str, Any]) -> dict[str, Any]:
     players = set(team.get("players") or [])
     zone_totals: dict[str, dict[str, Any]] = {}
@@ -641,6 +653,52 @@ def _aggregate_team_zones(result: dict[str, Any], team: dict[str, Any]) -> dict[
         "hotZones": zones[:5],
         "strongZones": strongest,
         "timeLeaders": sorted(zones, key=lambda row: row["seconds"], reverse=True)[:5],
+    }
+
+
+def _aggregate_team_zones_for_side(result: dict[str, Any], team: dict[str, Any], side: str) -> dict[str, Any]:
+    players = set(team.get("players") or [])
+    zone_totals: dict[str, dict[str, Any]] = {}
+
+    for row in result.get("zoneStatsRows") or []:
+        if row.get("player") not in players or _s(row.get("side")).lower() != side:
+            continue
+
+        zone_id = _s(row.get("zoneId"))
+        current = zone_totals.setdefault(
+            zone_id,
+            {
+                "zoneId": zone_id,
+                "zoneName": row.get("zoneName") or row.get("name") or zone_id,
+                "zoneColor": row.get("zoneColor"),
+                "seconds": 0.0,
+                "visits": 0,
+                "roundsVisited": 0,
+                "kills": 0,
+                "deaths": 0,
+            },
+        )
+        current["seconds"] += _f(row.get("seconds"))
+        current["visits"] += _i(row.get("visits"))
+        current["kills"] += _i(row.get("kills"))
+        current["deaths"] += _i(row.get("deaths"))
+        current["roundsVisited"] += 1
+
+    rows = []
+    for row in zone_totals.values():
+        rows.append(
+            {
+                **row,
+                "seconds": round(_f(row.get("seconds")), 2),
+                "kd": round(_i(row.get("kills")) / max(1, _i(row.get("deaths"))), 2),
+            }
+        )
+
+    rows.sort(key=lambda row: (_i(row.get("deaths")), _f(row.get("seconds"))), reverse=True)
+    return {
+        "hotZones": rows[:5],
+        "strongZones": sorted(rows, key=lambda row: (row["kd"], row["kills"], row["seconds"]), reverse=True)[:5],
+        "timeLeaders": sorted(rows, key=lambda row: row["seconds"], reverse=True)[:5],
     }
 
 
@@ -768,6 +826,46 @@ def _team_utility_profile(result: dict[str, Any], team: dict[str, Any], rosters:
     }
 
 
+def _utility_profile_for_rounds(profile: dict[str, Any], allowed_rounds: set[int]) -> dict[str, Any]:
+    rows = []
+    for row in profile.get("bySituation") or []:
+        rounds_used = [round_num for round_num in (row.get("roundsUsed") or []) if _i(round_num) in allowed_rounds]
+        rounds_won = [round_num for round_num in (row.get("roundsWon") or []) if _i(round_num) in allowed_rounds]
+        if not rounds_used:
+            continue
+        rows.append(
+            {
+                **row,
+                "roundsUsed": rounds_used,
+                "roundsWon": rounds_won,
+                "roundWinRate": round(len(rounds_won) / max(1, len(rounds_used)) * 100, 1),
+            }
+        )
+
+    rows.sort(key=lambda row: (row.get("impactScore", 0), row.get("roundWinRate", 0), row.get("throws", 0)), reverse=True)
+    return {
+        "bySituation": rows,
+        "bestSituations": rows[:5],
+        "worstSituations": sorted(rows, key=lambda row: (row.get("impactScore", 0), row.get("damagePerThrow", 0), -row.get("deathsAfterThrow", 0)))[:5],
+        "availablePhases": sorted({row.get("phase") for row in rows if row.get("phase")}),
+    }
+
+
+def _per_side_sections(result: dict[str, Any], team: dict[str, Any], rosters: list[dict[str, Any]], side_breakdown: dict[str, Any], utility_profile: dict[str, Any]) -> dict[str, Any]:
+    sections = {}
+    for side in ("t", "ct"):
+        rounds = _rounds_for_team_side(result, rosters, team.get("key"), side)
+        sections[side] = {
+            "side": side,
+            "rounds": sorted(rounds),
+            "stats": side_breakdown.get(side) or {},
+            "roundPatterns": _team_round_patterns(result, team.get("key"), rosters, allowed_rounds=rounds),
+            "zones": _aggregate_team_zones_for_side(result, team, side),
+            "utility": _utility_profile_for_rounds(utility_profile, rounds),
+        }
+    return sections
+
+
 def _key_round_for_team(result: dict[str, Any], target_team_key: str, rosters: list[dict[str, Any]]) -> dict[str, Any] | None:
     by_player = _team_by_player(rosters)
     score = _team_score(result, rosters)
@@ -886,6 +984,7 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
     round_patterns = _team_round_patterns(result, target_team["key"], rosters)
     zone_control = _aggregate_team_zones(result, target_team)
     utility_profile = _team_utility_profile(result, target_team, rosters)
+    side_sections = _per_side_sections(result, target_team, rosters, side_breakdown, utility_profile)
 
     problems = []
 
@@ -970,6 +1069,7 @@ def build_match_analysis_facts(result: dict[str, Any], team_key: str = "team_a")
         "targetTeamStats": target_stats,
         "opponentTeamStats": opponent_stats,
         "sideBreakdown": side_breakdown,
+        "sideSections": side_sections,
         "roundPatterns": round_patterns,
         "zoneControl": zone_control,
         "utilityProfile": utility_profile,
